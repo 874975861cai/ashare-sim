@@ -368,6 +368,20 @@ def selftest_mirror_lag():
         if mirror_lag_judgment(*args) != want:
             fails.append("镜像滞后判定错误（%s）：%s -> %s，应为 %s"
                          % (why, args, mirror_lag_judgment(*args), want))
+    # compare 接口的归一：ahead_by 是「远端比本地多」＝本地落后。
+    # 2026-12-10 用真实仓库正反两个方向各验过一次，别再把它写反。
+    cmp_cases = [
+        (("identical", 0, 0), (0, 0), "两边一致"),
+        (("ahead", 1, 0), (1, 0), "远端多 1 个提交＝本地落后 1"),
+        (("behind", 0, 1), (0, 1), "本地多 1 个提交＝本地领先 1"),
+        (("diverged", 3, 2), (3, 2), "分叉：落后 3 / 领先 2"),
+        (("weird", 1, 1), None, "无法解读的状态返回 None"),
+    ]
+    for (args, want, why) in cmp_cases:
+        got = mirror_gap_from_compare(*args)
+        if got != want:
+            fails.append("compare 归一错误（%s）：%s -> %s，应为 %s"
+                         % (why, args, got, want))
     return fails
 
 
@@ -765,6 +779,79 @@ def mirror_lag_judgment(behind, ahead):
     return "behind"
 
 
+def mirror_gap_from_compare(status, ahead_by, behind_by):
+    """把 api.github.com 的 compare 结果归一成 (behind, ahead)。纯函数，方便自测。
+
+    compare 的方向是 base(本地)...head(远端)：
+        ahead_by  = 远端比本地多的提交 = 本地落后多少个
+        behind_by = 本地比远端多的提交 = 本地领先多少个
+    2026-12-10 用 e0e2af6...364779ad 与反向各验一次确认了语义。
+    """
+    if status == "identical":
+        return 0, 0
+    if status not in ("ahead", "behind", "diverged"):
+        return None
+    try:
+        return int(ahead_by or 0), int(behind_by or 0)
+    except (TypeError, ValueError):
+        return None
+
+
+def _api_origin():
+    """从 origin 地址拼出 api.github.com 的仓库前缀，失败返回 (None, 原因)。"""
+    rc, url, _ = _git("remote", "get-url", "origin")
+    if rc != 0 or not url:
+        return None, "读不到 origin 地址"
+    m = re.search(r"github\.com[:/]+([^/]+)/([^/\s]+?)(?:\.git)?$", url.strip())
+    if not m:
+        return None, "origin 不是 github 仓库"
+    return "https://api.github.com/repos/%s/%s" % (m.group(1), m.group(2)), ""
+
+
+def _api_get(url):
+    """GET 一个 api.github.com 地址，失败重试一次。返回 (json, 失败原因)。"""
+    err = ""
+    for attempt in range(2):
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "ashare-sim-doctor"})
+            with urllib.request.urlopen(req, timeout=10) as r:
+                return json.loads(r.read().decode("utf-8")), ""
+        except Exception as e:  # noqa: BLE001
+            err = "%s(%s)" % (type(e).__name__, e)
+            if attempt == 0:
+                time.sleep(0.8)
+    return None, err
+
+
+def mirror_gap_via_api():
+    """git fetch 不通时，用 api.github.com 判本地副本落后多少。返回 (behind, ahead, 远端 sha)。
+
+    2026-12-10 的教训：github.com:443 被拦时 fetch 恒失败，旧逻辑直接 return 静默，
+    于是本地停在 12-08、远端已到 12-09，体检照样全绿——和 11-23 那次连续四天
+    看不见落后是同一个盲区，只是这次堵在传输层而不是钟点窗口上。
+    api.github.com 与 github.com 是两个主机，前者通（11-03、11-24 都验证过）。
+    """
+    base, why = _api_origin()
+    if not base:
+        return None, why
+    d, err = _api_get(base + "/commits?per_page=1")
+    if d is None or not isinstance(d, list) or not d:
+        return None, err or "取远端 HEAD 失败"
+    remote = d[0]["sha"]
+    rc, local, _ = _git("rev-parse", "HEAD")
+    if rc != 0 or not local:
+        return None, "读不到本地 HEAD"
+    if remote == local:
+        return 0, 0, remote
+    c, err = _api_get("%s/compare/%s...%s" % (base, local, remote))
+    if c is None:
+        return None, err or "compare 失败"
+    gap = mirror_gap_from_compare(c.get("status"), c.get("ahead_by"), c.get("behind_by"))
+    if gap is None:
+        return None, "compare 结果无法解读（%s）" % c.get("status")
+    return gap[0], gap[1], remote
+
+
 def check_mirror_lag():
     """本地镜像落后远端多少个提交——不看钟点的硬证据。
 
@@ -780,7 +867,29 @@ def check_mirror_lag():
     if _git("rev-parse", "--is-inside-work-tree")[0] != 0:
         return
     if _git("fetch", "--quiet", "origin", "main", timeout=45)[0] != 0:
-        return  # 网络抖动与账本无关，不喊；缺口由「任务心跳」在窗口内兜
+        # 2026-12-10：传输层被拦时 fetch 恒失败，静默 return 等于把「本地停在
+        # 昨天」这条最重要的证据一起咽掉。改走 api.github.com 只读取证：
+        # 能判出落后多少就如实告警；两条路都查不到才不喊。
+        gap = mirror_gap_via_api()
+        if gap[0] is None:
+            return
+        behind, ahead, remote = gap
+        local = _git("rev-parse", "--short", "HEAD")[1].strip()
+        if behind <= 0 and ahead <= 0:
+            add(OK, "账本", "镜像版本",
+                "与远端一致（%s，github.com 不通，经 api.github.com 核对）" % local)
+            return
+        if ahead > 0:
+            add(WARN, "账本", "镜像版本",
+                "本地领先 %d / 落后 %d 个提交（远端 %s），可能另有写者；"
+                "github.com 不通，不自动合并" % (ahead, behind, remote[:8]))
+            return
+        add(WARN, "账本", "镜像版本",
+            "本地镜像落后 %d 个提交（本地 %s / 远端 %s），github.com:443 不可达、"
+            "无法用 git 快进；账本最后净值行 %s。网络恢复后由任务心跳自动合并，"
+            "在此之前本地账本比云端旧"
+            % (behind, local, remote[:8], _ledger_last_day() or "无"))
+        return
 
     b, a = _git("rev-list", "--count", "HEAD..origin/main")[1], \
         _git("rev-list", "--count", "origin/main..HEAD")[1]
