@@ -141,6 +141,24 @@ def _git(*args, timeout=30):
         return 127, "", str(e)
 
 
+def _git_fetch_main(attempts=2, pause=0.8):
+    """fetch origin main，失败重试。返回 (成功?, 最后一次 stderr/异常)。
+
+    2026-12-14 踩过：体检里 fetch 失败报了「github.com:443 不可达」，4 分钟后
+    手工 fetch 一次就通、直接快进到远端最新。单次失败就下结论会把网络抖动
+    说成「网络不通」，随后一条「本地镜像落后」的 WARN 其实是噪音。
+    和 _api_get / _actions_runs 同一个处理原则：能重试的传输层错误先重试。
+    """
+    err = ""
+    for attempt in range(max(1, attempts)):
+        rc, _, err = _git("fetch", "--quiet", "origin", "main", timeout=45)
+        if rc == 0:
+            return True, ""
+        if attempt + 1 < attempts:
+            time.sleep(pause)
+    return False, err
+
+
 def sync_decision(behind, ahead, conflicts):
     """决定「本地副本要不要从云端拉一次」。
 
@@ -866,7 +884,7 @@ def check_mirror_lag():
     """
     if _git("rev-parse", "--is-inside-work-tree")[0] != 0:
         return
-    if _git("fetch", "--quiet", "origin", "main", timeout=45)[0] != 0:
+    if not _git_fetch_main()[0]:
         # 2026-12-10：传输层被拦时 fetch 恒失败，静默 return 等于把「本地停在
         # 昨天」这条最重要的证据一起咽掉。改走 api.github.com 只读取证：
         # 能判出落后多少就如实告警；两条路都查不到才不喊。
@@ -877,7 +895,7 @@ def check_mirror_lag():
         local = _git("rev-parse", "--short", "HEAD")[1].strip()
         if behind <= 0 and ahead <= 0:
             add(OK, "账本", "镜像版本",
-                "与远端一致（%s，github.com 不通，经 api.github.com 核对）" % local)
+                "与远端一致（%s，git fetch 不通，经 api.github.com 核对）" % local)
             return
         if ahead > 0:
             add(WARN, "账本", "镜像版本",
@@ -885,8 +903,8 @@ def check_mirror_lag():
                 "github.com 不通，不自动合并" % (ahead, behind, remote[:8]))
             return
         add(WARN, "账本", "镜像版本",
-            "本地镜像落后 %d 个提交（本地 %s / 远端 %s），github.com:443 不可达、"
-            "无法用 git 快进；账本最后净值行 %s。网络恢复后由任务心跳自动合并，"
+            "本地镜像落后 %d 个提交（本地 %s / 远端 %s），两次 git fetch 均失败、"
+            "无法快进；账本最后净值行 %s。网络恢复后由任务心跳自动合并，"
             "在此之前本地账本比云端旧"
             % (behind, local, remote[:8], _ledger_last_day() or "无"))
         return
