@@ -23,9 +23,11 @@
     0 = 全部 fresh 且窗口一致；1 = 有 fail；2 = 没有 fail，但有 stale / partial / 窗口错开。
     2 不并进 0：「刷到了」和「能跑但不是新的」是两件事，脚本自己得先分得清。
 """
+import json
 import os
 import sys
 import time
+import urllib.request
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import market      # noqa: E402
@@ -35,12 +37,123 @@ NDAYS = 5
 ATTEMPTS = 3
 WAIT_BASE = 25          # 退避 25s / 50s
 SPACING = 6             # 每只之间间隔，避开东财分钟级限流
+# 历史多日分时原来只有东财 push2his 一个来源：该域名 2026-12-15 盘中整段
+# 「TLS 握手后被对端直接断开」（push2 主域正常、腾讯正常），warmup 15 只全部
+# 降级 → 回测数据集只剩旧缓存、只剩 3 只标的有当日窗口。腾讯 day/query 一次
+# 请求就能给出最近 5 个交易日的分钟线与累计量额，同口径可拼出同一个窗口，
+# 作为东财多日窗口的第二来源。
+TX_DAYS_URL = "https://web.ifzq.gtimg.cn/appstock/app/day/query?code=%s"
+TX_DAYS_MAX = 5         # 腾讯 day/query 固定返回最近 5 个交易日
 # 这些异常说明代码或数据结构坏了，不是限流。重试只会把 bug 拖成 75 秒的「限流」，
 # 最后在 fail 里留一个代码，读日志的人看不出是代码问题。
 NO_RETRY = (KeyError, IndexError, TypeError, AttributeError, NameError)
 # 连续这么多只标的「重试到底仍是降级」就不再重试后面的：这说明整条接口挂了，
 # 再逐只等 75 秒只是把盘前例行拖成一个小时，刷不回来一分数据。
 GIVE_UP_STREAK = 3
+
+
+def _tx_symbol(code):
+    code = str(code)
+    if code.startswith("11") or code[0] in "56":
+        return "sh" + code
+    return "sz" + code
+
+
+def parse_tx_days(text, code, ndays):
+    """把腾讯 day/query 的响应解析成与东财 trends2 同构的 ticks。
+
+    行格式 `HHMM 价格 累计量 累计额`（量单位为手，额单位为元）：
+    vol 取当日相邻两行的累计量差、avg 取 累计额/(累计量*100)，
+    与 market.fetch_trends_tx 对当日分时的口径完全一致。
+    保留最近 ndays 个交易日，升序排列；不足 ndays 天时原样返回（由
+    _classify 判 partial），解析不出任何点返回 None。
+    """
+    text = text or ""
+    if not isinstance(text, str) or not text.lstrip().startswith("{"):
+        return None
+    d = json.loads(text)
+    sym = _tx_symbol(code)
+    node = ((d or {}).get("data") or {}).get(sym) or {}
+    arr = [x for x in (node.get("data") or []) if x.get("data")]
+    if not arr:
+        return None
+    arr.sort(key=lambda x: str(x.get("date") or ""))
+    arr = arr[-max(1, int(ndays)):]
+
+    ticks = []
+    for day_blob in arr:
+        ds = str(day_blob.get("date") or "")
+        if len(ds) != 8:
+            continue
+        day = "%s-%s-%s" % (ds[:4], ds[4:6], ds[6:8])
+        prev = 0.0
+        for line in day_blob.get("data") or []:
+            p = str(line).split()
+            if len(p) < 4:
+                continue
+            hm = p[0]
+            if len(hm) < 4:
+                continue
+            # 腾讯多日分时每个交易日 267 行：多了 13:00 与 15:01~15:30（盘后）。
+            # 东财 trends2 是 09:30~11:30 + 13:01~15:00 共 241 行，回测基线、
+            # dashboard 口径都按这份分钟序列标定；不裁掉会让同一天多出 26 根
+            # 均价几乎不动的盘后点，把 VWAP/动量/低点反弹悄悄改掉。
+            if not ("0930" <= hm <= "1130" or "1301" <= hm <= "1500"):
+                continue
+            try:
+                price = float(p[1])
+                cvol = float(p[2])
+                camt = float(p[3])
+            except (TypeError, ValueError):
+                continue
+            if price <= 0:
+                continue
+            avg = camt / (cvol * 100) if cvol else price
+            ticks.append({
+                "t": "%s %s:%s" % (day, hm[:2], hm[2:]),
+                "price": price,
+                "vol": max(0.0, cvol - prev),
+                "avg": round(avg, 4),
+            })
+            prev = cvol
+
+    if not ticks:
+        return None
+    qt = (node.get("qt") or {}).get(sym) or []
+    name = qt[1] if len(qt) > 1 else None
+    try:
+        preclose = float(qt[4]) if len(qt) > 4 and qt[4] else None
+    except (TypeError, ValueError):
+        preclose = None
+    return {"code": str(code), "name": name, "preclose": preclose,
+            "ticks": ticks, "source": "tx_days"}
+
+
+def _fetch_tx_days(code, ndays):
+    """东财多日分时不可用时的第二来源。失败一律返回 None，不抛异常。"""
+    url = TX_DAYS_URL % _tx_symbol(code)
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=12) as r:
+            txt = r.read().decode("utf-8", "ignore")
+        return parse_tx_days(txt, code, ndays)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _persist_multi(code, ndays, out):
+    """多日窗口按「最近 N 个交易日」落盘，文件名用抓取日、_as_of 记真实截止日。
+
+    与 market._store_today 的多日分支保持同一格式；不调用该私有函数是为了
+    让本模块能独立在云端（HEAD 版 market 尚无此函数时）运行。
+    """
+    days = sorted({(t.get("t") or "")[:10] for t in (out.get("ticks") or [])} - {""})
+    if not days:
+        return out
+    path = market._cpath("trends_%s_%d_%s.json"
+                         % (str(code), int(ndays), time.strftime("%Y%m%d")))
+    market._write(path, {"_ts": time.time(), "_as_of": days[-1], "data": out})
+    return out
 
 
 def _classify(tr, ndays):
@@ -101,6 +214,19 @@ def warm(codes=None, ndays=NDAYS, verbose=True):
             state, note = _classify(tr, ndays)
             if state == "fresh":
                 break
+            # 东财多日窗口不可用（stale）时，先试腾讯多日分时第二来源；
+            # 拿到完整的 ndays 天窗口就落盘按新鲜处理，避免整池只剩旧缓存。
+            code_s = str(c)
+            if (state == "stale" and 1 < ndays <= TX_DAYS_MAX
+                    and len(code_s) == 6 and code_s.isdigit()):
+                fb = _fetch_tx_days(c, ndays)
+                if fb:
+                    fs, _fn = _classify(fb, ndays)
+                    if fs == "fresh":
+                        _persist_multi(c, ndays, fb)
+                        tr, state = fb, fs
+                        note = "东财不可用，已用腾讯多日分时兜底"
+                        break
             # 降级 = 这一次没刷到，只是拿旧文件顶上。对「把缓存刷到今天」来说
             # 它就是失败，必须重试。原实现这里直接 break 去记账，重试分支只对
             # **完全没有缓存**的标的生效（那种情况 fetch_trends 才抛错），于是
